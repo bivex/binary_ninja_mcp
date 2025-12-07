@@ -15,6 +15,7 @@ class BinaryNinjaMCP:
 
     def start_server(self, bv):
         try:
+            bn.log_info(f"MCP Max start_server called with bv: {bool(bv)}")
             # Require an active BinaryView (match menu behavior)
             if bv is None:
                 bn.log_debug("MCP Max start requested but no BinaryView is active; deferring")
@@ -82,12 +83,14 @@ def _apply_settings_to_config():
 
 def _try_autostart_for_bv(bv):
     try:
+        bn.log_debug(f"MCP Max trying autostart for bv: {bool(bv)}")
         # Respect manual stop; do not auto-start until user starts explicitly
         global _mcp_user_stopped
         if _mcp_user_stopped:
             bn.log_debug("MCP Max autostart suppressed due to manual stop")
             return
         plugin.start_server(bv)
+        bn.log_debug("MCP Max autostart completed")
     except Exception as e:
         bn.log_error(f"MCP Max autostart failed: {e}")
 
@@ -133,8 +136,6 @@ def _show_no_bv_popup():
 # ------- Status bar indicator -------
 _status_button = None
 _status_container = None
-_indicator_timer = None
-_bv_monitor_timer = None
 
 
 def _sidebar_icon_margin_default() -> int:
@@ -260,7 +261,8 @@ def _ensure_status_indicator():
 
         # Ensure we run on UI thread if available
         try:
-            ui.execute_on_main_thread(_create)
+            from binaryninjaui import execute_on_main_thread
+            execute_on_main_thread(_create)
         except Exception:
             _create()
     except Exception:
@@ -282,374 +284,98 @@ def _set_status_indicator(running: bool):
                 _status_button.setStyleSheet("margin:0; padding:0 6px; border:0; border-radius:1px;")
 
         try:
-            ui.execute_on_main_thread(_update)
+            from binaryninjaui import execute_on_main_thread
+            execute_on_main_thread(_update)
         except Exception:
             _update()
     except Exception:
         pass
 
 
-def _start_indicator_watcher():
-    """Periodically ensure the indicator exists after UI becomes ready.
-
-    Some environments initialize UI context late; this watcher is a light
-    safety net that creates and updates the indicator shortly after load.
-    It stops itself once the indicator exists.
-    """
-    global _indicator_timer
+def _ensure_status_indicator_once():
+    """Ensure status indicator exists, called only when needed."""
     try:
-        import binaryninjaui as ui
-        from PySide6.QtCore import QTimer
-
-        if _indicator_timer is not None:
-            return
-
-        def _tick():
-            try:
-                _ensure_status_indicator()
-                _set_status_indicator(bool(plugin.server and plugin.server.server))
-                if _status_button is not None and hasattr(_indicator_timer, "stop"):
-                    _indicator_timer.stop()
-            except Exception:
-                pass
-
-        _indicator_timer = QTimer()
-        _indicator_timer.setInterval(500)
-        _indicator_timer.timeout.connect(_tick)
-
-        def _start():
-            try:
-                _tick()
-                _indicator_timer.start()
-            except Exception:
-                pass
-
-        try:
-            ui.execute_on_main_thread(_start)
-        except Exception:
-            _start()
-    except Exception:
-        pass
+        bn.log_debug("MCP Max status indicator creation disabled to prevent crashes")
+        # Disabled to prevent UI initialization crashes
+        # _ensure_status_indicator()
+        # running = bool(plugin.server and plugin.server.server)
+        # _set_status_indicator(running)
+        # bn.log_debug(f"MCP Max status indicator updated: running={running}")
+    except Exception as e:
+        bn.log_debug(f"MCP Max status indicator error: {e}")
 
 
 def _schedule_status_init():
-    """Ensure the status control appears ASAP on app load."""
+    """Ensure the status control appears once after UI is ready."""
     try:
+        bn.log_debug("MCP Max scheduling status init")
         import binaryninjaui as ui
         from PySide6.QtCore import QTimer
 
         def _init_once():
             try:
-                _ensure_status_indicator()
-                _set_status_indicator(bool(plugin.server and plugin.server.server))
-            except Exception:
-                pass
+                bn.log_debug("MCP Max status init timer fired")
+                _ensure_status_indicator_once()
+            except Exception as e:
+                bn.log_debug(f"MCP Max status init error: {e}")
 
-        # Attempt immediately and then with several short delays
+        # Single delayed initialization
         try:
-            ui.execute_on_main_thread(_init_once)
-        except Exception:
-            _init_once()
-
-        for delay in (200, 500, 1000, 1500, 2000):
-            try:
-                ui.execute_on_main_thread(lambda d=delay: QTimer.singleShot(d, _init_once))
-            except Exception:
-                pass
-    except Exception:
-        pass
+            from binaryninjaui import execute_on_main_thread
+            execute_on_main_thread(lambda: QTimer.singleShot(1000, _init_once))
+            bn.log_debug("MCP Max status init timer scheduled")
+        except Exception as e:
+            bn.log_debug(f"MCP Max status init scheduling error: {e}")
+    except Exception as e:
+        bn.log_debug(f"MCP Max _schedule_status_init error: {e}")
 
 
-def _start_bv_monitor():
-    """Start a lightweight UI timer that keeps the server's BinaryView list in sync in near real-time.
-
-    - Registers any newly opened views discovered via UI contexts
-    - Prunes closed views so /binaries reflects current state without user interaction
-    """
-    global _bv_monitor_timer
+def _sync_current_bv():
+    """Sync current BinaryView from UI context when needed."""
     try:
-        import binaryninjaui as ui
-        from PySide6.QtCore import QTimer
-
-        if _bv_monitor_timer is not None:
+        ops = plugin.server.binary_ops if (plugin.server and plugin.server.binary_ops) else None
+        if not ops:
+            bn.log_debug("MCP Max _sync_current_bv: no ops")
+            return
+        if ops.current_view is not None:
+            bn.log_debug("MCP Max _sync_current_bv: already has current_view")
             return
 
-        def _discover_all_open_bvs(ops):
-            """Heuristically discover all open BinaryViews from UI and sync registry.
-
-            Attempts multiple UI paths defensively; safe if some APIs are unavailable.
-            """
-            try:
-                from binaryninjaui import UIContext
-            except Exception:
-                UIContext = None
-
-            found_fns: set[str] = set()
-            found_bvs: list = []
-            contexts = []
-            try:
-                if UIContext and hasattr(UIContext, "allContexts"):
-                    contexts = list(UIContext.allContexts())
-            except Exception:
-                contexts = []
-            if not contexts and UIContext:
-                try:
-                    ctx = UIContext.activeContext()
-                    if ctx:
-                        contexts = [ctx]
-                except Exception:
-                    contexts = []
-
-            def _collect_from_frame(vf):
-                try:
-                    if vf and hasattr(vf, "getCurrentBinaryView"):
-                        bv = vf.getCurrentBinaryView()
-                        if bv:
-                            found_bvs.append(bv)
-                except Exception:
-                    pass
-                # Try alternative accessors
-                try:
-                    if vf and hasattr(vf, "getBinaryView"):
-                        bv2 = vf.getBinaryView()
-                        if bv2:
-                            found_bvs.append(bv2)
-                except Exception:
-                    pass
-
-            for ctx in contexts:
-                # Current frame
-                try:
-                    vf = ctx.getCurrentViewFrame()
-                    _collect_from_frame(vf)
-                except Exception:
-                    pass
-                # Any additional frames if available
-                for attr in ("getViewFrames", "viewFrames", "allViewFrames", "frames"):
-                    try:
-                        getter = getattr(ctx, attr, None)
-                        frames = None
-                        if callable(getter):
-                            frames = getter()
-                        elif getter is not None:
-                            frames = getter
-                        if frames:
-                            for vf2 in list(frames):
-                                _collect_from_frame(vf2)
-                    except Exception:
-                        continue
-
-            # Register discovered BVs and build set of filenames
-            for bv in found_bvs:
-                try:
-                    ops.register_view(bv)
-                    fn = None
-                    try:
-                        if getattr(bv, 'file', None):
-                            fn = getattr(bv.file, 'filename', None)
-                    except Exception:
-                        fn = None
-                    if fn:
-                        found_fns.add(str(fn))
-                except Exception:
-                    continue
-            return found_fns
-
-
-        def _tick():
-            try:
-                ops = plugin.server.binary_ops if (plugin.server and plugin.server.binary_ops) else None
-                if not ops:
-                    return
-
-                # First, prune internal weakrefs and get a snapshot of tracked views
-                try:
-                    current_list = ops.list_open_binaries()
-                except Exception:
-                    current_list = []
-
-                # Discover all open BVs from UI and sync registry (returns filenames)
-                try:
-                    ui_fns = _discover_all_open_bvs(ops) or set()
-                except Exception:
-                    ui_fns = set()
-
-                # Do not prune solely based on UI heuristics; UI enumeration may miss open tabs.
-                # Rely on explicit close notifications and weakref pruning in ops.
-
-                # Keep MCP-selected active view independent of UI focus.
-                # Only adopt a UI-active view if there is no current selection
-                # (e.g., after the previously selected view was actually closed
-                # and pruned by weakrefs).
-                try:
-                    if ops.current_view is None:
-                        try:
-                            from binaryninjaui import UIContext
-                            act_ctx = UIContext.activeContext()
-                            act_bv = None
-                            if act_ctx:
-                                vf = act_ctx.getCurrentViewFrame()
-                                if vf and hasattr(vf, 'getCurrentBinaryView'):
-                                    act_bv = vf.getCurrentBinaryView()
-                            ops.current_view = act_bv
-                            if act_bv:
-                                ops.register_view(act_bv)
-                        except Exception:
-                            # If UI is unavailable or no active view, leave as None
-                            pass
-                except Exception:
-                    pass
-            except Exception:
-                # Never raise out of the timer
-                pass
-
-        _bv_monitor_timer = QTimer()
-        _bv_monitor_timer.setInterval(1000)  # 1s; light periodic sync
-        _bv_monitor_timer.timeout.connect(_tick)
-
-        def _start():
-            try:
-                _tick()
-                _bv_monitor_timer.start()
-            except Exception:
-                pass
-
+        bn.log_debug("MCP Max _sync_current_bv: syncing...")
+        # Only adopt a UI-active view if there is no current selection
         try:
-            ui.execute_on_main_thread(_start)
-        except Exception:
-            _start()
-    except Exception:
-        pass
+            from binaryninjaui import UIContext
+            act_ctx = UIContext.activeContext()
+            act_bv = None
+            if act_ctx:
+                vf = act_ctx.getCurrentViewFrame()
+                if vf and hasattr(vf, 'getCurrentBinaryView'):
+                    act_bv = vf.getCurrentBinaryView()
+            if act_bv:
+                ops.current_view = act_bv
+                ops.register_view(act_bv)
+                bn.log_debug("MCP Max _sync_current_bv: synced successfully")
+        except Exception as e:
+            bn.log_debug(f"MCP Max _sync_current_bv error: {e}")
+    except Exception as e:
+        bn.log_debug(f"MCP Max _sync_current_bv outer error: {e}")
 
 
-# Install UI notifications (when UI is available)
+# UI notifications disabled to prevent crashes during initialization
 try:
-    import binaryninjaui as ui
-
-    class _MCPMaxUINotification(ui.UIContextNotification):
-        def _get_active_bv(self):
-            try:
-                ctx = ui.UIContext.activeContext()
-                if ctx:
-                    vf = ctx.getCurrentViewFrame()
-                    if vf and hasattr(vf, "getCurrentBinaryView"):
-                        return vf.getCurrentBinaryView()
-            except Exception:
-                pass
-            return None
-
-        def OnViewChange(self, *args):  # signature varies across versions
-            try:
-                bv = self._get_active_bv()
-                # Ensure the status indicator exists and reflects current state
-                _ensure_status_indicator()
-                _set_status_indicator(bool(plugin.server and plugin.server.server))
-                _start_indicator_watcher()
-                _start_bv_monitor()
-                if bv:
-                    # Track the BinaryView for multi-binary support
-                    try:
-                        plugin.server.binary_ops.register_view(bv)
-                    except Exception:
-                        pass
-                    _try_autostart_for_bv(bv)
-            except Exception as e:
-                bn.log_error(f"MCP Max UI notification error: {e}")
-
-        # Some versions provide OnAfterOpenFile; handle if present
-        def OnAfterOpenFile(self, *args):  # type: ignore[override]
-            try:
-                bv = self._get_active_bv()
-                # Ensure the status indicator is present as soon as a file opens
-                _ensure_status_indicator()
-                _set_status_indicator(bool(plugin.server and plugin.server.server))
-                _start_indicator_watcher()
-                _start_bv_monitor()
-                if bv:
-                    try:
-                        plugin.server.binary_ops.register_view(bv)
-                    except Exception:
-                        pass
-                    _try_autostart_for_bv(bv)
-            except Exception as e:
-                bn.log_error(f"MCP Max OnAfterOpenFile error: {e}")
-
-        # Best-effort close notifications (may not be called on all versions)
-        def OnBeforeCloseFile(self, *args):  # type: ignore[override]
-            try:
-                bv = self._get_active_bv()
-                if bv and plugin.server and plugin.server.binary_ops:
-                    try:
-                        fn = getattr(bv.file, 'filename', None)
-                    except Exception:
-                        fn = None
-                    if fn:
-                        plugin.server.binary_ops.unregister_by_filename(fn)
-            except Exception:
-                pass
-
-        def OnAfterCloseFile(self, *args):  # type: ignore[override]
-            try:
-                # Force a prune after close
-                if plugin.server and plugin.server.binary_ops:
-                    _ = plugin.server.binary_ops.list_open_binaries()
-            except Exception:
-                pass
-
-        # Ensure status indicator exists when a UI context opens
-        def OnContextOpen(self, *args):  # type: ignore[override]
-            try:
-                _ensure_status_indicator()
-                _set_status_indicator(bool(plugin.server and plugin.server.server))
-                _start_indicator_watcher()
-            except Exception:
-                pass
-
-    ui.UIContext.registerNotification(_MCPMaxUINotification())
-    bn.log_info("MCP Max UI notifications installed")
-    # Ensure status control is present at startup with retries
-    _schedule_status_init()
-    _start_indicator_watcher()
-    _start_bv_monitor()
+    bn.log_info("MCP Max UI notifications disabled to prevent crashes")
+    bn.log_info("MCP Max status: server={}, binary_ops={}".format(
+        bool(plugin.server), bool(plugin.server.binary_ops if plugin.server else False)))
+    # UI manipulation disabled - too risky during plugin initialization
 except Exception as e:
-    # UI not available (headless) or API mismatch; ignore
-    bn.log_debug(f"MCP Max UI notifications not installed: {e}")
+    bn.log_debug(f"MCP Max UI setup skipped: {e}")
 
-# Attempt an immediate autostart if a BV is already open (e.g., .bndb loaded)
+# Autostart disabled to prevent UI initialization issues
 try:
-    from binaryninjaui import UIContext
-    ctx = UIContext.activeContext()
-    if ctx:
-        vf = ctx.getCurrentViewFrame()
-        if vf and hasattr(vf, "getCurrentBinaryView"):
-            bv = vf.getCurrentBinaryView()
-            if bv:
-                _try_autostart_for_bv(bv)
-    # Schedule a few retries on the UI thread to catch late BV availability
-    try:
-        import binaryninjaui as ui
-        from PySide6.QtCore import QTimer
-
-        def _kick_autostart():
-            try:
-                ctx2 = UIContext.activeContext()
-                if ctx2:
-                    vf2 = ctx2.getCurrentViewFrame()
-                    if vf2 and hasattr(vf2, "getCurrentBinaryView"):
-                        bv2 = vf2.getCurrentBinaryView()
-                        if bv2:
-                            _try_autostart_for_bv(bv2)
-                # also ensure status control exists after UI is fully ready
-                _schedule_status_init()
-            except Exception as _e:
-                bn.log_debug(f"MCP Max auto-start retry error: {_e}")
-
-        for delay in (200, 500, 1000, 1500, 2000):
-            ui.execute_on_main_thread(lambda d=delay: QTimer.singleShot(d, _kick_autostart))
-    except Exception:
-        pass
-except Exception:
-    pass
+    bn.log_debug("MCP Max autostart disabled to prevent crashes")
+    # UI-dependent autostart disabled during plugin initialization
+except Exception as e:
+    bn.log_debug(f"MCP Max autostart setup skipped: {e}")
 
 def _is_server_running() -> bool:
     try:
@@ -667,51 +393,34 @@ def _can_stop(bv) -> bool:
 
 
 # Register menu actions (always visible)
-bn.PluginCommand.register(
-    "MCP Server\\Start MCP Server",
-    "Start the Binary Ninja MCP server",
-    plugin.start_server,
-)
-bn.PluginCommand.register(
-    "MCP Server\\Stop MCP Server",
-    "Stop the Binary Ninja MCP server",
-    plugin.stop_server,
-)
+try:
+    bn.PluginCommand.register(
+        "MCP Server\\Start MCP Server",
+        "Start the Binary Ninja MCP server",
+        plugin.start_server,
+    )
+    bn.PluginCommand.register(
+        "MCP Server\\Stop MCP Server",
+        "Stop the Binary Ninja MCP server",
+        plugin.stop_server,
+    )
+    bn.log_info("MCP Max menu commands registered")
+except Exception as e:
+    bn.log_error(f"MCP Max failed to register menu commands: {e}")
 
 bn.log_info("Binary Ninja MCP plugin loaded successfully")
+bn.log_info("MCP Max: Plugin initialization complete")
 
 # Auto-start and settings UI removed
 
 # One-time MCP client auto-setup: install bridge entry into popular MCP clients
 try:
+    bn.log_debug("MCP Max running auto-setup")
     from .utils.auto_setup import install_mcp_clients
-    _ = install_mcp_clients(quiet=True)
-except Exception:
+    result = install_mcp_clients(quiet=True)
+    bn.log_info(f"MCP Max auto-setup completed: {result} configs modified")
+except Exception as e:
     # Best-effort; ignore failures to avoid disrupting plugin load
-    pass
+    bn.log_debug(f"MCP Max auto-setup failed: {e}")
 
-# Register global handler to discover and track all opened BinaryViews
-try:
-    from binaryninja.binaryview import BinaryViewType
-
-    def _on_bv_initial_analysis(bv):
-        try:
-            # Ensure server exists; even if not running, register the view for listing later
-            if plugin.server and plugin.server.binary_ops:
-                plugin.server.binary_ops.register_view(bv)
-        except Exception:
-            pass
-
-    try:
-        BinaryViewType.add_binaryview_initial_analysis_completion_event(_on_bv_initial_analysis)
-        bn.log_info("Registered BinaryView initial analysis completion event for MCP Max")
-    except Exception as e:
-        bn.log_debug(f"Unable to register BV analysis completion event: {e}")
-    # Also register finalized event to catch newly created/opened views early
-    try:
-        BinaryViewType.add_binaryview_finalized_event(_on_bv_initial_analysis)
-        bn.log_info("Registered BinaryView finalized event for MCP Max")
-    except Exception as e:
-        bn.log_debug(f"Unable to register BV finalized event: {e}")
-except Exception:
-    pass
+# BinaryView event registration removed - too aggressive and causes crashes
